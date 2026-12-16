@@ -3,26 +3,19 @@
 # Copyright (c) IPython Development Team.
 # Distributed under the terms of the BSD 3-Clause License.
 
-import matplotlib
-from IPython.core.getipython import get_ipython
-from IPython.core.interactiveshell import InteractiveShell
-from IPython.core.pylabtools import select_figure_formats
-from IPython.display import display
-from matplotlib import colors
-from matplotlib._pylab_helpers import Gcf
-from matplotlib.backends import backend_agg
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
-
 from .config import InlineBackend
 
 
-def new_figure_manager(num, *args, FigureClass=Figure, **kwargs):
+def new_figure_manager(num, *args, FigureClass=None, **kwargs):
     """
     Return a new figure manager for a new figure instance.
 
     This function is part of the API expected by Matplotlib backends.
     """
+    if FigureClass is None:
+        from matplotlib.figure import Figure
+
+        FigureClass = Figure
     return new_figure_manager_given_figure(num, FigureClass(*args, **kwargs))
 
 
@@ -32,6 +25,10 @@ def new_figure_manager_given_figure(num, figure):
 
     This function is part of the API expected by Matplotlib backends.
     """
+    import matplotlib
+    from IPython.display import display
+    from matplotlib.backends import backend_agg
+
     manager = backend_agg.new_figure_manager_given_figure(num, figure)
 
     # Hack: matplotlib FigureManager objects in interacive backends (at least
@@ -85,17 +82,25 @@ def show(close=None, block=None):
     """
     if close is None:
         close = InlineBackend.instance().close_figures
+    from matplotlib._pylab_helpers import Gcf
+
     try:
-        for figure_manager in Gcf.get_all_fig_managers():
-            display(
-                figure_manager.canvas.figure,
-                metadata=_fetch_figure_metadata(figure_manager.canvas.figure),
-            )
+        managers = Gcf.get_all_fig_managers()
+        if managers:
+            from IPython.display import display
+
+            for figure_manager in managers:
+                display(
+                    figure_manager.canvas.figure,
+                    metadata=_fetch_figure_metadata(figure_manager.canvas.figure),
+                )
     finally:
         show._to_draw = []
         # only call close('all') if any to close
         # close triggers gc.collect, which can be slow
         if close and Gcf.get_all_fig_managers():
+            import matplotlib
+
             matplotlib.pyplot.close("all")
 
 
@@ -119,6 +124,9 @@ def flush_figures():
     if not show._draw_called:
         return
 
+    from IPython.core.getipython import get_ipython
+    from matplotlib._pylab_helpers import Gcf
+
     try:
         if InlineBackend.instance().close_figures:
             # ignore the tracking, just draw and close all figures
@@ -135,17 +143,21 @@ def flush_figures():
 
         # exclude any figures that were closed:
         active = {fm.canvas.figure for fm in Gcf.get_all_fig_managers()}
-        for fig in [fig for fig in show._to_draw if fig in active]:
-            try:
-                display(fig, metadata=_fetch_figure_metadata(fig))
-            except Exception:
-                # safely show traceback if in IPython, else raise
-                ip = get_ipython()
-                if ip is None:
-                    raise
-                else:
-                    ip.showtraceback()
-                    return
+        to_draw = [fig for fig in show._to_draw if fig in active]
+        if to_draw:
+            from IPython.display import display
+
+            for fig in to_draw:
+                try:
+                    display(fig, metadata=_fetch_figure_metadata(fig))
+                except Exception:
+                    # safely show traceback if in IPython, else raise
+                    ip = get_ipython()
+                    if ip is None:
+                        raise
+                    else:
+                        ip.showtraceback()
+                        return
     finally:
         # clear flags for next round
         show._to_draw = []
@@ -155,7 +167,13 @@ def flush_figures():
 # Changes to matplotlib in version 1.2 requires a mpl backend to supply a default
 # figurecanvas. This is set here to a Agg canvas
 # See https://github.com/matplotlib/matplotlib/pull/1125
-FigureCanvas = FigureCanvasAgg
+def __getattr__(name):
+    if name == "FigureCanvas":
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+        globals()["FigureCanvas"] = FigureCanvasAgg
+        return FigureCanvasAgg
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def configure_inline_support(shell, backend):
@@ -170,6 +188,8 @@ def configure_inline_support(shell, backend):
     # If using our svg payload backend, register the post-execution
     # function that will pick up the results for display.  This can only be
     # done with access to the real shell object.
+    import matplotlib
+    from IPython.core.pylabtools import select_figure_formats
 
     cfg = InlineBackend.instance(parent=shell)
     cfg.shell = shell
@@ -208,16 +228,26 @@ def configure_inline_support(shell, backend):
 
 def _enable_matplotlib_integration():
     """Enable extra IPython matplotlib integration when we are loaded as the matplotlib backend."""
-    ip = get_ipython()
+    try:
+        from IPython.core.getipython import get_ipython
+    except ImportError:
+        return
 
-    import matplotlib
+    ip = get_ipython()
+    if not ip:
+        return
+
+    try:
+        import matplotlib
+    except ImportError:
+        return
 
     if matplotlib.__version_info__ >= (3, 10):
         backend = matplotlib.get_backend(auto_select=False)
     else:
         backend = matplotlib.rcParams._get("backend")
 
-    if ip and backend in ("inline", "module://matplotlib_inline.backend_inline"):
+    if backend in ("inline", "module://matplotlib_inline.backend_inline"):
         from IPython.core.pylabtools import activate_matplotlib
 
         try:
@@ -260,12 +290,16 @@ def _is_light(color):
     """Determines if a color (or each of a sequence of colors) is light (as
     opposed to dark). Based on ITU BT.601 luminance formula (see
     https://stackoverflow.com/a/596241)."""
+    from matplotlib import colors
+
     rgbaArr = colors.to_rgba_array(color)
     return rgbaArr[:, :3].dot((0.299, 0.587, 0.114)) > 0.5
 
 
 def _is_transparent(color):
     """Determine transparency from alpha."""
+    from matplotlib import colors
+
     rgba = colors.to_rgba(color)
     return rgba[3] < 0.5
 
@@ -303,6 +337,9 @@ def set_matplotlib_formats(*formats, **kwargs):
     :ref:`Pillow Image file formats <handbook/image-file-formats>`.
     """
     # build kwargs, starting with InlineBackend config
+    from IPython.core.interactiveshell import InteractiveShell
+    from IPython.core.pylabtools import select_figure_formats
+
     cfg = InlineBackend.instance()
     kw = {}
     kw.update(cfg.print_figure_kwargs)
